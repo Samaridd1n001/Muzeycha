@@ -561,6 +561,7 @@ const FRAMES = {
   }
 };
 const ART_H = 200;
+let artBox = null;                       // oxirgi chizilgan rasmning devor qatlamidagi joyi
 function artRect(i, cy, maxW) {
   const p = photos[i];
   let w = Math.min(220, maxW), h = 170;
@@ -593,8 +594,11 @@ function paintArt(g, i, w0, cy, st, maxW) {
     ellipse(g, cx, ry, 6, 6, st.hi);
   }
   g.fillStyle = '#f6efdd'; g.fillRect(r.x - 6, r.y - 6, r.w + 12, r.h + 12);
-  if (p) g.drawImage(p.img, r.x, r.y, r.w, r.h);
-  else {
+  if (p) {
+    g.drawImage(p.img, r.x, r.y, r.w, r.h);
+    const m = g.getTransform();            // boshi (u, v) va o'lchami, 0..1
+    artBox = [m.a * r.x + m.e, m.d * r.y + m.f, m.a * r.w, m.d * r.h].map(v => v / 1024);
+  } else {
     g.fillStyle = vgrad(g, r.y, r.y + r.h, ['#d9ccb0', '#eee4cd']); g.fillRect(r.x, r.y, r.w, r.h);
     if (guest) { g.fillStyle = '#7d6a45'; fitText(g, 'Bo‘sh ramka', 0, cy, r.w - 20, 22); }
     else {
@@ -959,8 +963,25 @@ uniform float uPix, uTime, uNear;
 uniform sampler2DArray uWall;
 uniform sampler2D uFloor;
 uniform sampler2DArray uChar;
+uniform sampler2DArray uArt;   // rasmlarning o'zi, yuqori sifatda
+uniform vec4 uRect[9];         // rasm devor qatlamida qayerda: boshi (u, v) va o'lchami
 out vec4 outColor;
 const float PI = 3.14159265;
+float artT = -1.0;             // ko'rinayotgan nur rasmga tegsa, ungacha masofa
+// uv rasm ustiga tushsa, rang siqilgan devor rasmidan emas, rasmning o'z qatlamidan olinadi
+// size — devor qatlamining metrdagi eni va bo'yi, px — bitta ekran nuqtasiga to'g'ri keladigan metr
+bool artAt(vec2 uv, int layer, vec2 size, float px, float blur, out vec3 col){
+  col = vec3(0.0);
+  vec4 r = uRect[layer];
+  if (r.z <= 0.0) return false;
+  vec2 q = (uv - r.xy)/r.zw;
+  if (q.x < 0.0 || q.y < 0.0 || q.x > 1.0 || q.y > 1.0) return false;
+  vec2 m = r.zw*size;
+  float lod = max(log2(px*1024.0/sqrt(m.x*m.y)) - 0.3, 0.0) + blur;
+  col = textureLod(uArt, vec3(q, float(layer - 1)), lod).rgb;
+  col *= 1.0 - 0.28*(1.0 - clamp(q.y*m.y/0.14, 0.0, 1.0));   // ramkaning yuqoridan tushgan soyasi
+  return true;
+}
 
 float hash(vec2 p){ return fract(sin(dot(p, vec2(127.1,311.7)))*43758.5453); }
 float noise(vec2 p){ vec2 i = floor(p), f = fract(p); f = f*f*(3.0-2.0*f);
@@ -1040,10 +1061,11 @@ void main(){
   } else col = shell(ro, rd, 0.0, t);
   col = objects(ro, rd, col, t);
   col = person(ro, rd, col, t);
-  col = atmos(ro, rd, col, t);
+  bool onArt = abs(t - artT) < 0.0001;     // rasm oldida hech narsa yo'q
+  col = mix(col, atmos(ro, rd, col, t), onArt ? 0.2 : 1.0);
   vec2 v = n*0.5;
-  col *= 1.01 - VIGNETTE*dot(v, v);
-  col += (hash(gl_FragCoord.xy) - 0.5)/160.0;
+  col *= 1.01 - VIGNETTE*dot(v, v)*(onArt ? 0.25 : 1.0);
+  col += (hash(gl_FragCoord.xy) - 0.5)/(onArt ? 400.0 : 160.0);
   outColor = vec4(col, 1.0);
 }`;
 
@@ -1096,7 +1118,13 @@ vec3 shell(vec3 ro, vec3 rd, float blur, out float t){
     float layer = floor(s);
     float facing = max(abs(dot(rd.xz, p.xz/R)), 0.35);
     float lod = max(log2(t*uPix*186.0/sqrt(facing)), 0.0) + blur;
-    vec3 col = textureLod(uWall, vec3(fract(s), 1.0 - p.y/HW, layer), lod).rgb;
+    vec2 uv = vec2(fract(s), 1.0 - p.y/HW);
+    vec3 col, art;
+    if (artAt(uv, int(layer), vec2(SEC*R, HW), t*uPix/sqrt(facing), blur, art)) {
+      if (blur < 0.5) artT = t;
+      return art;
+    }
+    col = textureLod(uWall, vec3(uv, layer), lod).rgb;
     col *= mix(0.62, 1.0, smoothstep(0.0, 0.5, p.y));
     float colDist = min(fract(s), 1.0 - fract(s))*SEC*R;
     col *= mix(0.55, 1.0, smoothstep(0.1, 0.75, colDist));
@@ -1230,7 +1258,13 @@ vec3 shell(vec3 ro, vec3 rd, float blur, out float t){
   int layer = LAY[WP[w].y + int(s)];
   float facing = max(abs(dot(rd.xz, WL[w].xy)), 0.35);
   float lod = max(log2(t*uPix*(1024.0/pw)*0.8/sqrt(facing)), 0.0) + blur;
-  vec4 tx = textureLod(uWall, vec3(fract(s), 1.0 - p.y/HW, float(layer)), lod);
+  vec2 uv = vec2(fract(s), 1.0 - p.y/HW);
+  vec3 art;
+  if (artAt(uv, layer, vec2(pw, HW), t*uPix/sqrt(facing), blur, art)) {
+    if (blur < 0.5) artT = t;
+    return art*mix(vec3(1.0), wallTone(p), 0.25);
+  }
+  vec4 tx = textureLod(uWall, vec3(uv, float(layer)), lod);
   // burchaklardagi soya
   float corner = WL[w].w*0.5 - abs(dot(p.xz, vec2(WL[w].y, -WL[w].x)));
   float shade = mix(0.6, 1.0, smoothstep(0.0, 0.9, corner))*mix(0.7, 1.0, smoothstep(0.0, 0.45, p.y));
@@ -2251,6 +2285,10 @@ const wallCanvas = makeCanvas(1024, 1024), charCanvas = makeCanvas(256, 320);
 const wctx = wallCanvas.getContext('2d'), cctx = charCanvas.getContext('2d');
 let glOk = false, programs = {}, U = null, wallTex, floorTex, charTex, loadedRoom = -1;
 const wallDirty = new Set();
+// rasmlar devor rasmiga qo'shib siqilmaydi: har biri o'zining 1024×1024 qatlamida turadi
+const artCanvas = makeCanvas(1024, 1024), actx = artCanvas.getContext('2d');
+const artRects = new Float32Array(SECTORS * 4), artSrc = [];
+let artTex;
 
 function initGL() {
   const params = (target, mip) => {
@@ -2269,6 +2307,11 @@ function initGL() {
   gl.activeTexture(gl.TEXTURE2);
   charTex = gl.createTexture(); gl.bindTexture(gl.TEXTURE_2D_ARRAY, charTex); params(gl.TEXTURE_2D_ARRAY, false);
   gl.texStorage3D(gl.TEXTURE_2D_ARRAY, 1, gl.RGBA8, 256, 320, MAX_PEERS + 1);
+  gl.activeTexture(gl.TEXTURE3);
+  artTex = gl.createTexture(); gl.bindTexture(gl.TEXTURE_2D_ARRAY, artTex);
+  gl.texStorage3D(gl.TEXTURE_2D_ARRAY, 11, gl.RGBA8, 1024, 1024, N);
+  params(gl.TEXTURE_2D_ARRAY, true);
+  artSrc.length = 0; artRects.fill(0);
   peers.forEach(p => p.key = '');
   programs = {}; loadedRoom = -1; glOk = true;
 }
@@ -2282,10 +2325,10 @@ function buildProgram(room) {
   gl.linkProgram(prog);
   if (!gl.getProgramParameter(prog, gl.LINK_STATUS)) throw new Error(gl.getProgramInfoLog(prog));
   const u = { prog };
-  for (const n of ['uRes','uTan','uCam','uF','uR','uU','uPN','uAt','uCount','uPix','uTime','uNear','uWall','uFloor','uChar'])
+  for (const n of ['uRes','uTan','uCam','uF','uR','uU','uPN','uAt','uCount','uPix','uTime','uNear','uWall','uFloor','uChar','uArt','uRect'])
     u[n] = gl.getUniformLocation(prog, n);
   gl.useProgram(prog);
-  gl.uniform1i(u.uWall, 0); gl.uniform1i(u.uFloor, 1); gl.uniform1i(u.uChar, 2);
+  gl.uniform1i(u.uWall, 0); gl.uniform1i(u.uFloor, 1); gl.uniform1i(u.uChar, 2); gl.uniform1i(u.uArt, 3);
   return u;
 }
 function loadRoom(i) {
@@ -2305,19 +2348,35 @@ function loadRoom(i) {
 function flushWalls() {
   if (!wallDirty.size) return;
   const room = ROOMS[loadedRoom], H = room.HW * 100;
-  gl.activeTexture(gl.TEXTURE0); gl.bindTexture(gl.TEXTURE_2D_ARRAY, wallTex);
+  let newArt = false;
   for (const k of wallDirty) {
+    gl.activeTexture(gl.TEXTURE0); gl.bindTexture(gl.TEXTURE_2D_ARRAY, wallTex);
     const w = room.widths[k];
     wctx.setTransform(1, 0, 0, 1, 0, 0); wctx.clearRect(0, 0, 1024, 1024);
     wctx.save(); wctx.setTransform(1024 / w, 0, 0, 1024 / H, 512, 0);
-    room.paint(wctx, k, w);
+    artBox = null; room.paint(wctx, k, w);
     wctx.restore();
     wctx.save(); wctx.globalCompositeOperation = 'source-atop';
     wctx.fillStyle = wctx.createPattern(grain, 'repeat'); wctx.fillRect(0, 0, 1024, 1024); wctx.restore();
     gl.texSubImage3D(gl.TEXTURE_2D_ARRAY, 0, 0, 0, k, 1024, 1024, 1, gl.RGBA, gl.UNSIGNED_BYTE, wallCanvas);
+    artRects.set(artBox || [0, 0, 0, 0], k * 4);
+    if (artBox && uploadArt(k - 1)) newArt = true;
   }
   wallDirty.clear();
+  gl.activeTexture(gl.TEXTURE0); gl.bindTexture(gl.TEXTURE_2D_ARRAY, wallTex);
   gl.generateMipmap(gl.TEXTURE_2D_ARRAY);
+  if (newArt) { gl.activeTexture(gl.TEXTURE3); gl.bindTexture(gl.TEXTURE_2D_ARRAY, artTex); gl.generateMipmap(gl.TEXTURE_2D_ARRAY); }
+}
+// i-rasmni o'z qatlamiga yuklaydi (o'zgargan bo'lsagina)
+function uploadArt(i) {
+  const p = photos[i];
+  if (!p || artSrc[i] === p.src) return false;
+  actx.imageSmoothingQuality = 'high';
+  actx.fillStyle = '#fff'; actx.fillRect(0, 0, 1024, 1024); actx.drawImage(p.img, 0, 0, 1024, 1024);
+  gl.activeTexture(gl.TEXTURE3); gl.bindTexture(gl.TEXTURE_2D_ARRAY, artTex);
+  gl.texSubImage3D(gl.TEXTURE_2D_ARRAY, 0, 0, 0, i, 1024, 1024, 1, gl.RGBA, gl.UNSIGNED_BYTE, artCanvas);
+  artSrc[i] = p.src;
+  return true;
 }
 
 /* =============== O'yin holati =============== */
@@ -2330,9 +2389,13 @@ let cw = 1, ch = 1, quality = Math.min(window.devicePixelRatio || 1, 1.5);
 const room3 = () => ROOMS[activeRoom];
 const isFlat = () => !!(ROOMS[activeRoom] && ROOMS[activeRoom].flat);
 
+// yurganda tezlik uchun "quality", to'xtaganda rasm tiniq ko'rinishi uchun yuqoriroq aniqlik
+let sharp = Math.min(window.devicePixelRatio || 1, 2), res = quality, rested = 0, drawnAt = 0, lag = 0, drawn = 0;
+const stillRes = () => Math.max(quality, Math.min(sharp, Math.sqrt(1.7e6 / (cw * ch))));
 function resize() {
   cw = window.innerWidth; ch = window.innerHeight;
-  canvas.width = Math.round(cw * quality); canvas.height = Math.round(ch * quality);
+  canvas.width = Math.round(cw * res); canvas.height = Math.round(ch * res);
+  drawnAt = 0;
 }
 window.addEventListener('resize', resize); resize();
 
@@ -2489,6 +2552,7 @@ function render() {
   gl.uniform1f(U.uPix, 2 * cam.ty / canvas.height);
   gl.uniform1f(U.uTime, time % 600);
   gl.uniform1f(U.uNear, near >= 0 ? near + 1 : -5);
+  gl.uniform4fv(U.uRect, artRects);
   gl.drawArrays(gl.TRIANGLES, 0, 3);
 }
 
@@ -2570,6 +2634,7 @@ async function shrink(file) {
     const k = Math.min(1, 1400 / Math.max(im.width, im.height));
     const c = makeCanvas(Math.max(1, Math.round(im.width * k)), Math.max(1, Math.round(im.height * k)));
     const g = c.getContext('2d');
+    g.imageSmoothingQuality = 'high';
     g.fillStyle = '#fff'; g.fillRect(0, 0, c.width, c.height);
     g.drawImage(im, 0, 0, c.width, c.height);
     return c.toDataURL('image/jpeg', .86);
@@ -2885,7 +2950,7 @@ if (gl) {
   });
 }
 
-let last = 0, slow = 0, frames = 0;
+let last = 0, slow = 0, frames = 0, lastDrew = false;
 function loop(now) {
   const dt = Math.min((now - last) / 1000 || 0, .05), raw = now - last; last = now; time = now / 1000;
   liveTick(dt);
@@ -2894,13 +2959,28 @@ function loop(now) {
     if (n !== near) { near = n; refresh(); }
     Flat.render(); Flat.drawMap();
   } else if (playing && glOk && loadedRoom === activeRoom) {
-    // sekin telefonda sifatni biroz pasaytiradi
-    if (raw < 500) { slow += raw; frames++; }
+    // sekin telefonda yurish paytidagi aniqlikni biroz pasaytiradi
+    if (res === quality && drawn === res && raw < 500) { slow += raw; frames++; }
     if (frames >= 45) {
-      if (slow / frames > 34 && quality > .6) { quality = Math.max(.6, quality * .82); resize(); }
+      if (slow / frames > 34 && quality > .6) quality = Math.max(.6, quality * .82);
       slow = frames = 0;
     }
-    if ($('#viewer').hidden && $('#share').hidden) { update(dt); render(); drawMap(); }
+    // to'xtab turgandagi tiniq kadr ham juda og'ir kelsa, uni biroz yengillashtiradi
+    if (res > quality && drawn === res && lastDrew && raw < 2000) {
+      lag = raw > 220 ? lag + 1 : 0;
+      if (lag >= 4) { sharp = Math.max(1.6, sharp * .85); lag = 0; }
+    }
+    lastDrew = false;
+    if ($('#viewer').hidden && $('#share').hidden) {
+      update(dt);
+      const busyNow = player.moving || auto || stickV.x || stickV.y || keys.size;
+      rested = busyNow ? 0 : rested + dt;
+      const want = rested > .2 ? stillRes() : quality;
+      if (want !== res || canvas.width !== Math.round(cw * res)) { res = want; resize(); }
+      // tinch turganda kadrlar siyrakroq chiziladi: telefon qizimaydi
+      if (res === quality || now - drawnAt >= 48) { render(); drawnAt = now; drawn = res; lastDrew = true; }
+      drawMap();
+    }
   } else if (!playing && step === 0) drawPreview();
   placeTags();
   requestAnimationFrame(loop);
