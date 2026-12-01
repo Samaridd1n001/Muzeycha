@@ -2462,6 +2462,7 @@ const stillPixels = PERF === 'AVERAGE' ? 6e5 : PERF === 'LOW' ? 3e5 : 1.7e6;
 const stillRes = () => Math.max(quality, Math.min(sharp, Math.sqrt(stillPixels / (cw * ch))));
 // video karta oldingi kadrni tugatganini kuzatadi
 let frame = null, probe = 2, slowFrames = 0, goodFrames = 0;
+let quiet = 0;                      // 3D zal ochiq turib, birorta kadr chiqmagan vaqt (soniya)
 const probeRes = () => Math.min(quality, Math.sqrt(6e4 / (cw * ch)));
 function dropFrame() { if (frame) { gl.deleteSync(frame.sync); frame = null; } }
 function gpuBusy(now) {
@@ -2475,6 +2476,7 @@ function gpuBusy(now) {
   return false;
 }
 function measured(ms, f) {
+  quiet = 0;
   if (probe) {                          // birinchi kadr tayyorgarlik bilan, ikkinchisi o'lchov
     if (!--probe && ms > 300 * SLOW) goLite();
     return;
@@ -2495,7 +2497,7 @@ function goLite() {
   syncLite();
   if (playing && !isFlat()) {
     activeRoom = -1; selectRoom(FLAT_ROOM);
-    enter('3D zal bu telefonga og‘irlik qildi. Yengil zal ochildi.');
+    enter('3D zal bu telefonda ishlamadi. Yengil zal ochildi.');
   }
 }
 document.addEventListener('visibilitychange', () => {
@@ -3121,7 +3123,7 @@ $('#setup').onsubmit = e => {
   else enter();
 };
 function show(inGame) {
-  playing = inGame; stopInput();
+  playing = inGame; stopInput(); quiet = 0;
   $('#setup').hidden = inGame;
   $('#hud').hidden = $('#stick').hidden = !inGame;
   canvas.hidden = !inGame || isFlat(); flatCanvas.hidden = !inGame || !isFlat();
@@ -3176,8 +3178,10 @@ $('#edit').onclick = () => { show(false); renderSlots(); goStep(guest ? 0 : 1); 
 if (gl) {
   let losses = 0;
   canvas.addEventListener('webglcontextlost', e => {
+    const used = glReady;
     e.preventDefault(); frame = null; glOk = false; glReady = false; loadedRoom = -1;
-    if (!document.hidden && ++losses > 1) goLite();     // ikkinchi marta uzilsa, 3D to'xtatiladi
+    // 3D hali barqaror ishlamasdan yoki ikkinchi marta uzilsa, qaytishi kutilmaydi: ekran oq qolib ketadi
+    if (!document.hidden && used && (++losses > 1 || goodFrames < 30)) goLite();
   });
   canvas.addEventListener('webglcontextrestored', () => {
     glOk = true; programs = {};
@@ -3189,6 +3193,8 @@ let last = 0;
 function loop(now) {
   const dt = Math.min((now - last) / 1000 || 0, .05); last = now; time = now / 1000;
   liveTick(dt);
+  // sababi nima bo'lsa ham, 3D zal bir necha soniya kadr bermasa, yengil zal ochiladi
+  if (playing && !isFlat() && !opening && $('#viewer').hidden && $('#share').hidden && (quiet += dt) > 6 * SLOW) goLite();
   if (playing && isFlat()) {
     const n = Flat.update(dt);
     if (n !== near) { near = n; refresh(); }
